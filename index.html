@@ -1,0 +1,1125 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>主力操盘·清仓受限·拉升耗资·真音效</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <style>
+        .btn-clickable { transition: all 0.1s; user-select: none; }
+        .btn-clickable:active { transform: scale(0.96); }
+        .kline-canvas { background: #0f1218; border-radius: 12px; }
+        .action-feedback { animation: fadePulse 0.5s; }
+        @keyframes fadePulse { 0%,100%{opacity:1} 50%{opacity:0.7} }
+        .guide-card { background: rgba(30,41,59,0.8); backdrop-filter: blur(4px); }
+        .volume-bar { transition: height 0.2s; }
+    </style>
+</head>
+<body class="bg-[#0a0c12] text-white font-sans">
+    <div id="app" class="max-w-lg mx-auto px-4 py-6 pb-28"></div>
+
+    <script>
+        // ---------- 音效引擎（强制用户手势激活，100%响）----------
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        let audioCtx = null;
+        let audioAllowed = false;  // 是否已激活
+
+        function initAudio() {
+            if (audioCtx) return;
+            try {
+                audioCtx = new AudioContext();
+                // 不自动resume，等用户首次点击
+            } catch (e) {}
+        }
+
+        // 真正播放声音（内部调用）
+        function _playBeep(type = 'click') {
+            if (!audioCtx || !audioAllowed) return;
+            try {
+                const now = audioCtx.currentTime;
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                
+                let freq = 600, duration = 0.06, vol = 0.08;
+                switch(type) {
+                    case 'buy': freq = 880; vol = 0.15; duration = 0.12; break;
+                    case 'sell': freq = 220; vol = 0.15; duration = 0.15; break;
+                    case 'limitUp': freq = 1200; vol = 0.2; duration = 0.2; break;
+                    case 'limitDown': freq = 180; vol = 0.2; duration = 0.25; break;
+                    case 'suspend': freq = 300; vol = 0.25; duration = 0.3; break;
+                    case 'finish': freq = 1400; vol = 0.3; duration = 0.4; break;
+                    case 'phase': freq = 760; vol = 0.12; duration = 0.1; break;
+                    case 'wait': freq = 520; vol = 0.1; duration = 0.08; break;
+                    case 'reset': freq = 640; vol = 0.15; duration = 0.15; break;
+                    default: freq = 600; vol = 0.08; duration = 0.06;
+                }
+                osc.frequency.value = freq;
+                gain.gain.value = vol;
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+                osc.start(now);
+                osc.stop(now + duration);
+            } catch(e) {}
+        }
+
+        // 外部调用：先尝试激活音频，再播放
+        function playBeep(type = 'click') {
+            if (!audioCtx) initAudio();
+            if (!audioCtx) return;
+            if (audioCtx.state === 'suspended') {
+                audioCtx.resume().then(() => {
+                    audioAllowed = true;
+                    _playBeep(type);
+                }).catch(() => {});
+            } else {
+                audioAllowed = true;
+                _playBeep(type);
+            }
+        }
+
+        // ---------- 全局配置 ----------
+        const INIT_CAPITAL = 500000000;      // 5亿
+        const LIMIT_RATIO = 0.10;            // ±10%
+        
+        const MARKET_SIZES = {
+            '小盘': { 
+                name: '小盘股', totalShares: 5000000, initPrice: 45, 
+                impactFactor: 0.8, followerSensitivity: 1.5,
+                desc: '流通500万股，冲击高，易涨停' 
+            },
+            '中盘': { 
+                name: '中盘股', totalShares: 10000000, initPrice: 50,
+                impactFactor: 0.45, followerSensitivity: 1.0,
+                desc: '流通1000万股，常规难度' 
+            },
+            '大盘': { 
+                name: '大盘股', totalShares: 20000000, initPrice: 55,
+                impactFactor: 0.25, followerSensitivity: 0.7,
+                desc: '流通2000万股，需高控盘' 
+            }
+        };
+        let CURRENT_SIZE = '中盘';
+
+        // ----- 玩家状态 -----
+        let player = {
+            capital: INIT_CAPITAL,
+            shares: 0,
+            cost: 0,
+            phase: '吸筹',
+            totalAsset: INIT_CAPITAL
+        };
+
+        // ----- 市场状态 -----
+        let market = {
+            totalShares: MARKET_SIZES[CURRENT_SIZE].totalShares,
+            price: MARKET_SIZES[CURRENT_SIZE].initPrice,
+            preClose: MARKET_SIZES[CURRENT_SIZE].initPrice,
+            openPrice: 0,
+            highPrice: 0,
+            lowPrice: 0,
+            volume: 0,
+            totalVolume: 0,
+            followerRatio: 0.3,
+            regulatorRisk: 0,
+            suspended: false,
+            suspendDays: 0,
+            limitUp: false,
+            limitDown: false,
+            limitUpBlock: 0,
+            limitDownBlock: 0,
+            impactFactor: MARKET_SIZES[CURRENT_SIZE].impactFactor,
+            followerSensitivity: MARKET_SIZES[CURRENT_SIZE].followerSensitivity,
+            dailyClose: [],        // 最近三日收盘价
+            deviation3Day: 0
+        };
+
+        // ----- K线数据（每日一根）-----
+        let klineData = [];
+        let currentCandle = null;
+        
+        // ----- 时间与回合 -----
+        let dayCount = 0;
+        let gameFinished = false;
+        let finalResult = null;
+        
+        // ----- 界面状态 -----
+        let showGuide = true;
+
+        // ----- 反馈消息 -----
+        let lastAction = '✨ 开局';
+        let lastActionResult = `5亿资金 · ${CURRENT_SIZE} · 自由操盘`;
+
+        // ---------- 初始化/重置市场 ----------
+        function initMarket(resetSize = CURRENT_SIZE) {
+            const cfg = MARKET_SIZES[resetSize];
+            market.totalShares = cfg.totalShares;
+            market.price = cfg.initPrice;
+            market.preClose = cfg.initPrice;
+            market.openPrice = cfg.initPrice;
+            market.highPrice = cfg.initPrice;
+            market.lowPrice = cfg.initPrice;
+            market.volume = 0;
+            market.totalVolume = 0;
+            market.followerRatio = 0.3;
+            market.regulatorRisk = 0;
+            market.suspended = false;
+            market.suspendDays = 0;
+            market.limitUp = false;
+            market.limitDown = false;
+            market.limitUpBlock = 0;
+            market.limitDownBlock = 0;
+            market.impactFactor = cfg.impactFactor;
+            market.followerSensitivity = cfg.followerSensitivity;
+            market.dailyClose = [cfg.initPrice, cfg.initPrice, cfg.initPrice];
+            market.deviation3Day = 0;
+
+            // 生成20根历史K线
+            klineData = [];
+            let basePrice = cfg.initPrice - 2 + Math.random() * 4;
+            for (let i = 0; i < 20; i++) {
+                let open = basePrice + (Math.random() - 0.5) * 2;
+                let close = open + (Math.random() - 0.5) * 1.8;
+                let high = Math.max(open, close) + Math.random() * 0.8;
+                let low = Math.min(open, close) - Math.random() * 0.8;
+                klineData.push({
+                    open, high, low, close,
+                    volume: 200000 + Math.random() * 300000,
+                    time: i
+                });
+                basePrice = close;
+            }
+            let last = klineData[klineData.length-1].close;
+            market.price = last;
+            market.preClose = last;
+            market.dailyClose = [last, last, last];
+            
+            startNewCandle();
+        }
+
+        // ----- 新的一天（日K线）-----
+        function startNewCandle() {
+            if (currentCandle) {
+                currentCandle.close = market.price;
+                currentCandle.high = Math.max(currentCandle.high, market.price);
+                currentCandle.low = Math.min(currentCandle.low, market.price);
+                currentCandle.volume = market.volume;
+                klineData.push(currentCandle);
+                if (klineData.length > 40) klineData.shift();
+                market.totalVolume += market.volume;
+                
+                market.dailyClose.shift();
+                market.dailyClose.push(market.price);
+            }
+            
+            market.preClose = market.price;
+            market.openPrice = market.price;
+            market.highPrice = market.price;
+            market.lowPrice = market.price;
+            market.volume = 0;
+            market.limitUp = false;
+            market.limitDown = false;
+            
+            currentCandle = {
+                open: market.price,
+                high: market.price,
+                low: market.price,
+                close: market.price,
+                volume: 0,
+                time: dayCount
+            };
+        }
+
+        // ----- 更新当日K线（交易时）-----
+        function updateCandle(price, vol) {
+            if (currentCandle) {
+                currentCandle.high = Math.max(currentCandle.high, price);
+                currentCandle.low = Math.min(currentCandle.low, price);
+                currentCandle.close = price;
+                currentCandle.volume += vol;
+            }
+            market.volume += vol;
+            market.highPrice = Math.max(market.highPrice, price);
+            market.lowPrice = Math.min(market.lowPrice, price);
+        }
+
+        // ----- 涨跌停限制 -----
+        function applyPriceLimit(desiredPrice) {
+            let upper = market.preClose * (1 + LIMIT_RATIO);
+            let lower = market.preClose * (1 - LIMIT_RATIO);
+            let newPrice = Math.min(Math.max(desiredPrice, lower), upper);
+            market.limitUp = (newPrice >= upper);
+            market.limitDown = (newPrice <= lower);
+            return newPrice;
+        }
+
+        // ----- 控盘力度（持仓占比 ≤1）-----
+        function getControlPower() {
+            let ratio = Math.min(player.shares / market.totalShares, 1.0);
+            let multiplier = 0.5 + ratio * 3.0;  // 0%→0.5x, 50%→2.0x, 100%→3.5x
+            return { ratio, multiplier };
+        }
+
+        // ----- 冲击系数（控盘倍率影响）-----
+        function getImpactMultiplier(baseAmount) {
+            let control = getControlPower();
+            return market.impactFactor * control.multiplier;
+        }
+
+        // ----- 真实停牌规则：三日累计涨跌幅±20%触发-----
+        function checkAndTriggerSuspension() {
+            if (market.suspended) return true;
+            if (market.dailyClose.length === 3) {
+                let first = market.dailyClose[0];
+                let last = market.dailyClose[2];
+                let change = (last - first) / first * 100;
+                market.deviation3Day = change;
+                
+                if (Math.abs(change) >= 20) {
+                    market.suspended = true;
+                    market.suspendDays = Math.floor(Math.random() * 2) + 1; // 1-2天
+                    market.regulatorRisk = 50 + Math.floor(Math.random() * 30);
+                    playBeep('suspend');
+                    showFeedback('⚠️ 触发停牌', `三日累计涨跌幅 ${change.toFixed(1)}% 超过20%，停牌${market.suspendDays}天`);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // ---------- 核心交易 ----------
+        function buyShares(volume) {
+            playBeep('buy');
+            if (gameFinished) { showFeedback('❌ 游戏已结束', '请重置'); renderGame(); return; }
+            if (market.suspended) { showFeedback('⏸️ 停牌中', '无法交易'); renderGame(); return; }
+            
+            let maxSharesByMoney = Math.floor(player.capital / market.price);
+            let maxSharesByFloat = market.totalShares - player.shares;
+            let maxShares = Math.min(maxSharesByMoney, maxSharesByFloat);
+            
+            volume = Math.min(volume, maxShares);
+            if (volume <= 0) { 
+                if (maxSharesByFloat <= 0) showFeedback('❌ 已满仓', '持股已达流通盘100%');
+                else showFeedback('❌ 资金不足', '');
+                renderGame(); 
+                return; 
+            }
+            
+            // 涨停时极难买入
+            if (market.limitUp) {
+                if (market.limitUpBlock >= 1 && Math.random() > 0.15) {
+                    showFeedback('❌ 涨停封死', '无法买入');
+                    renderGame();
+                    return;
+                }
+            }
+            
+            let executePrice = market.price;
+            let buyValue = volume * executePrice;
+            
+            // 全仓涨停预判
+            let totalBuyValue = player.capital;
+            let impactEst = (totalBuyValue / 20000000) * getImpactMultiplier(totalBuyValue);
+            let estPrice = market.price * (1 + impactEst);
+            let canLimitUp = estPrice >= market.preClose * 1.1;
+            
+            player.shares += volume;
+            player.capital -= buyValue;
+            
+            // 更新成本
+            if (player.cost === 0) player.cost = executePrice;
+            else player.cost = (player.cost * (player.shares - volume) + executePrice * volume) / player.shares;
+            
+            // 股价影响
+            let impact = 0;
+            if (!market.limitUp) {
+                impact = (buyValue / 20000000) * getImpactMultiplier(buyValue);
+                impact *= (1 + market.followerRatio * market.followerSensitivity * 0.3);
+            }
+            let desiredPrice = market.price * (1 + impact);
+            let newPrice = applyPriceLimit(desiredPrice);
+            
+            if (newPrice >= market.preClose * 1.1 && market.price < market.preClose * 1.1) {
+                market.limitUpBlock++;
+                playBeep('limitUp');
+            } else {
+                market.limitUpBlock = 0;
+            }
+            
+            market.price = newPrice;
+            market.followerRatio = Math.min(0.9, market.followerRatio + 0.01 + impact * 2 * market.followerSensitivity);
+            
+            if (impact > 0.01) {
+                market.regulatorRisk = Math.min(100, market.regulatorRisk + Math.floor(impact * 150));
+            }
+            
+            updateCandle(market.price, volume);
+            
+            let msg = `均价 ¥${executePrice.toFixed(2)} | 现价 ${market.price.toFixed(2)} (${((market.price-market.preClose)/market.preClose*100).toFixed(1)}%)`;
+            if (market.limitUp) msg += ' 📈涨停';
+            if (canLimitUp) msg += ' | 全仓可涨停';
+            showFeedback(`💰 买入 ${(volume/10000).toFixed(0)}万股`, msg);
+            renderGame();
+        }
+
+        // ----- 卖出（带真实流动性限制，无法一天清仓）-----
+        function sellShares(volume) {
+            playBeep('sell');
+            if (gameFinished) { showFeedback('❌ 游戏已结束', '请重置'); renderGame(); return; }
+            if (market.suspended) { showFeedback('⏸️ 停牌中', '无法交易'); renderGame(); return; }
+            
+            volume = Math.min(volume, player.shares);
+            if (volume <= 0) { showFeedback('❌ 没有持仓', ''); renderGame(); return; }
+            
+            // 跌停时卖出困难
+            if (market.limitDown) {
+                if (market.limitDownBlock >= 1 && Math.random() > 0.2) {
+                    showFeedback('❌ 跌停封死', '无法卖出');
+                    renderGame();
+                    return;
+                }
+            }
+            
+            // 真实流动性：单次最大卖出量受跟风盘和当前成交量限制，不能无限卖出
+            // 这里简化：单次最大卖出不超过流通盘的2% 或 持仓的30%，取较大者，但至少能卖1万股
+            let maxSellByLiquidity = Math.max(
+                Math.floor(market.totalShares * 0.02), 
+                Math.floor(player.shares * 0.3)
+            );
+            maxSellByLiquidity = Math.min(maxSellByLiquidity, player.shares);
+            
+            // 如果用户请求超过流动性限制，按最大流动性卖出，并提示
+            let originalVolume = volume;
+            if (volume > maxSellByLiquidity) {
+                volume = maxSellByLiquidity;
+                showFeedback(`⚠️ 单笔卖出受限`, `市场深度不足，实际卖出 ${(volume/10000).toFixed(0)}万股（原${(originalVolume/10000).toFixed(0)}万股）`);
+                // 但继续执行
+            }
+            
+            let executePrice = market.price;
+            let sellValue = volume * executePrice;
+            
+            player.shares -= volume;
+            player.capital += sellValue * 0.998; // 滑点
+            
+            // 打压股价
+            let impact = 0;
+            if (!market.limitDown) {
+                impact = (sellValue / 20000000) * getImpactMultiplier(sellValue) * 0.8;
+                impact *= (1 + (1 - market.followerRatio) * 0.3);
+            }
+            let desiredPrice = market.price * (1 - impact);
+            let newPrice = applyPriceLimit(desiredPrice);
+            
+            if (newPrice <= market.preClose * 0.9 && market.price > market.preClose * 0.9) {
+                market.limitDownBlock++;
+                playBeep('limitDown');
+            } else {
+                market.limitDownBlock = 0;
+            }
+            
+            market.price = newPrice;
+            market.followerRatio = Math.max(0.1, market.followerRatio - 0.02 - impact * 1.5);
+            
+            if (impact > 0.01) {
+                market.regulatorRisk = Math.min(100, market.regulatorRisk + Math.floor(impact * 150));
+            }
+            
+            updateCandle(market.price, volume);
+            
+            // 出货阶段清仓 → 游戏结束（必须等最后一笔卖完，现在可能没卖完）
+            if (player.phase === '出货' && player.shares === 0) {
+                finishGame();
+            }
+            
+            showFeedback(`📉 卖出 ${(volume/10000).toFixed(0)}万股`, 
+                `均价 ¥${executePrice.toFixed(2)} | 打压 ${(impact*100).toFixed(1)}%` + 
+                (originalVolume > volume ? ` (部分未成交)` : ``));
+            renderGame();
+        }
+
+        // ----- 游戏结束结算 -----
+        function finishGame() {
+            gameFinished = true;
+            let totalAsset = player.capital;
+            let profit = totalAsset - INIT_CAPITAL;
+            let rate = (profit / INIT_CAPITAL * 100).toFixed(2);
+            
+            let rating = 'D';
+            if (rate >= 200) rating = 'SSS';
+            else if (rate >= 100) rating = 'SS';
+            else if (rate >= 50) rating = 'S';
+            else if (rate >= 20) rating = 'A';
+            else if (rate >= 0) rating = 'B';
+            else if (rate >= -20) rating = 'C';
+            else rating = 'D';
+            
+            finalResult = { days: dayCount, profit, rate, rating };
+            playBeep('finish');
+            showFeedback('🏆 一轮游结束', `操盘${dayCount}天 | 收益率 ${rate}% | 评级 ${rating}`);
+            renderGame();
+        }
+
+        // ----- 等待一日（情绪化波动）-----
+        function waitDay() {
+            playBeep('wait');
+            if (gameFinished) { renderGame(); return; }
+            
+            if (market.suspended) {
+                market.suspendDays--;
+                if (market.suspendDays <= 0) {
+                    market.suspended = false;
+                    market.regulatorRisk = Math.max(0, market.regulatorRisk - 20);
+                    showFeedback('📢 复牌', '监管核查结束，恢复交易');
+                } else {
+                    market.followerRatio *= 0.98;
+                    market.regulatorRisk = Math.max(0, market.regulatorRisk - 8);
+                    showFeedback('⏳ 停牌等待', `还剩 ${market.suspendDays} 天复牌 · 风险 ${market.regulatorRisk}%`);
+                }
+                renderGame();
+                return;
+            }
+            
+            // 情绪化波动：跟风情绪越高，正向偏移越大
+            let sentimentDrift = (market.followerRatio - 0.3) * 0.02; // -0.006 ~ +0.012
+            let randomComponent = (Math.random() - 0.5) * 0.01;      // -0.5% ~ +0.5%
+            let totalChange = sentimentDrift + randomComponent;
+            
+            let desiredPrice = market.price * (1 + totalChange);
+            let newPrice = applyPriceLimit(desiredPrice);
+            market.price = newPrice;
+            
+            market.followerRatio = Math.max(0.1, market.followerRatio * 0.99);
+            market.regulatorRisk = Math.max(0, market.regulatorRisk - 2);
+            
+            dayCount++;
+            startNewCandle();
+            checkAndTriggerSuspension();
+            
+            showFeedback('⏳ 等待一日', 
+                `股价 ${newPrice.toFixed(2)} (${(totalChange*100).toFixed(2)}%) · 跟风 ${(market.followerRatio*100).toFixed(0)}% · 三日偏离 ${market.deviation3Day.toFixed(1)}%`);
+            renderGame();
+        }
+
+        // ----- 策略操作（洗盘、拉升等）-----
+        function washShake() {
+            playBeep('click');
+            if (gameFinished || market.suspended) { showFeedback('❌ 当前无法操作',''); renderGame(); return; }
+            let drop = 0.07 + Math.random() * 0.03;
+            let desired = market.price * (1 - drop);
+            let newPrice = applyPriceLimit(desired);
+            market.price = newPrice;
+            market.followerRatio = Math.max(0.1, market.followerRatio * 0.6);
+            if (player.shares > 50000) {
+                let sellVol = Math.min(30000, player.shares);
+                player.shares -= sellVol;
+                player.capital += sellVol * market.price * 0.998;
+            }
+            market.regulatorRisk = Math.min(100, market.regulatorRisk + 5);
+            market.limitDownBlock = 0;
+            updateCandle(market.price, 800000);
+            showFeedback('🌪️ 急跌洗盘', `跌幅 ${(drop*100).toFixed(0)}% | 跟风盘 ${(market.followerRatio*100).toFixed(0)}%`);
+            renderGame();
+        }
+        function washSideways() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            let change = (Math.random() * 0.04) - 0.02;
+            let desired = market.price * (1 + change);
+            let newPrice = applyPriceLimit(desired);
+            market.price = newPrice;
+            market.followerRatio = Math.max(0.15, market.followerRatio * 0.85);
+            market.regulatorRisk = Math.min(100, market.regulatorRisk + 2);
+            updateCandle(market.price, 500000);
+            showFeedback('📊 横盘洗盘', '换手率上升，浮筹减少');
+            renderGame();
+        }
+        function washCollect() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            let drop = 0.12 + Math.random() * 0.05;
+            let desired = market.price * (1 - drop);
+            let newPrice = applyPriceLimit(desired);
+            market.price = newPrice;
+            market.followerRatio = Math.max(0.1, market.followerRatio * 0.5);
+            market.regulatorRisk = Math.min(100, market.regulatorRisk + 8);
+            let buyVol = Math.min(80000, Math.floor(player.capital / market.price * 0.3), market.totalShares - player.shares);
+            if (buyVol > 0) {
+                player.shares += buyVol;
+                player.capital -= buyVol * market.price;
+            }
+            updateCandle(market.price, 1200000);
+            showFeedback('🕳️ 向下挖坑', '暴力洗盘，低位回补');
+            renderGame();
+        }
+        function washFakeBreak() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            let desired1 = market.price * 1.03;
+            let newPrice1 = applyPriceLimit(desired1);
+            market.price = newPrice1;
+            updateCandle(market.price, 600000);
+            let desired2 = market.price * 0.96;
+            let newPrice2 = applyPriceLimit(desired2);
+            market.price = newPrice2;
+            market.followerRatio = Math.max(0.2, market.followerRatio * 0.7);
+            market.regulatorRisk = Math.min(100, market.regulatorRisk + 6);
+            updateCandle(market.price, 400000);
+            showFeedback('🎭 假突破洗盘', '冲高回落，诱多后杀跌');
+            renderGame();
+        }
+
+        // ----- 拉升操作（消耗资金）-----
+        function pullUp(ratio) {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            
+            // 拉升需要资金！每拉1%消耗总资产0.3%~1.0%（控盘力越高消耗越少）
+            let control = getControlPower();
+            let costRatio = 0.01 - control.ratio * 0.007; // 0%控盘→1.0%, 100%控盘→0.3%
+            costRatio = Math.max(0.003, Math.min(0.01, costRatio));
+            
+            let targetPrice = market.price * (1 + ratio);
+            let limitPrice = market.preClose * 1.1;
+            let actualRatio = Math.min(ratio, (limitPrice - market.price) / market.price);
+            if (actualRatio <= 0) {
+                showFeedback('❌ 已达涨停', '无法继续拉升');
+                renderGame();
+                return;
+            }
+            
+            let costAmount = player.totalAsset * costRatio * (actualRatio / 0.01); // 按比例缩放
+            if (player.capital < costAmount) {
+                showFeedback('❌ 资金不足', `拉升需 ${formatMoney(costAmount)}`);
+                renderGame();
+                return;
+            }
+            
+            // 扣钱
+            player.capital -= costAmount;
+            
+            let desired = market.price * (1 + actualRatio);
+            let newPrice = applyPriceLimit(desired);
+            let realRatio = (newPrice / market.price) - 1;
+            market.price = newPrice;
+            
+            market.followerRatio = Math.min(0.9, market.followerRatio + realRatio * 1.5 * market.followerSensitivity);
+            market.regulatorRisk = Math.min(100, market.regulatorRisk + Math.floor(realRatio * 200));
+            
+            if (realRatio >= 0.099) {
+                market.limitUpBlock++;
+                playBeep('limitUp');
+            }
+            updateCandle(market.price, 1500000);
+            
+            showFeedback('🚀 拉升', 
+                `涨幅 ${(realRatio*100).toFixed(1)}% ${realRatio>=0.099?'📈涨停':''} | 耗资 ${formatMoney(costAmount)}`);
+            renderGame();
+        }
+
+        function pullUpPulse() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            // 脉冲拉升4%然后回落2% (消耗较少资金)
+            let control = getControlPower();
+            let costRatio = 0.005 - control.ratio * 0.003; // 0.5%~0.2%
+            costRatio = Math.max(0.002, Math.min(0.005, costRatio));
+            
+            let costAmount = player.totalAsset * costRatio;
+            if (player.capital < costAmount) {
+                showFeedback('❌ 资金不足', `脉冲需 ${formatMoney(costAmount)}`);
+                renderGame();
+                return;
+            }
+            player.capital -= costAmount;
+            
+            let desired1 = market.price * 1.04;
+            let newPrice1 = applyPriceLimit(desired1);
+            market.price = newPrice1;
+            updateCandle(market.price, 800000);
+            let desired2 = market.price * 0.98;
+            let newPrice2 = applyPriceLimit(desired2);
+            market.price = newPrice2;
+            market.followerRatio = Math.min(0.85, market.followerRatio + 0.05);
+            market.regulatorRisk = Math.min(100, market.regulatorRisk + 8);
+            updateCandle(market.price, 600000);
+            showFeedback('⚡ 分时脉冲', `快速试盘 | 耗资 ${formatMoney(costAmount)}`);
+            renderGame();
+        }
+
+        // ----- 其他策略（压单、托盘、对倒）-----
+        function pressPrice() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            let desired = market.price * 0.97;
+            let newPrice = applyPriceLimit(desired);
+            market.price = newPrice;
+            if (player.shares > 20000) {
+                player.shares -= 20000;
+                player.capital += 20000 * market.price * 0.998;
+            }
+            market.followerRatio *= 0.95;
+            updateCandle(market.price, 300000);
+            showFeedback('📉 盘口压单', '压制股价，控制成本');
+            renderGame();
+        }
+        function maintainPrice() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            if (player.capital > 1000000) {
+                let desired = market.price * 1.02;
+                let newPrice = applyPriceLimit(desired);
+                market.price = newPrice;
+                player.capital -= 500000;
+                let buyVol = Math.floor(500000 / newPrice);
+                buyVol = Math.min(buyVol, market.totalShares - player.shares);
+                if (buyVol > 0) player.shares += buyVol;
+                market.followerRatio = Math.min(0.9, market.followerRatio + 0.02);
+                updateCandle(market.price, 400000);
+                showFeedback('🛡️ 大单托盘', '维护股价，掩护出货');
+            }
+            renderGame();
+        }
+        function sellFake() {
+            playBeep('click');
+            if (gameFinished || market.suspended) return;
+            if (player.shares > 100000 && player.capital > 500000) {
+                let vol = Math.min(50000, player.shares);
+                player.shares -= vol;
+                player.capital += vol * market.price * 0.998;
+                player.capital -= vol * market.price * 0.2; // 对倒成本
+                market.followerRatio = Math.min(0.9, market.followerRatio + 0.03);
+                market.volume += vol * 2;
+                updateCandle(market.price, vol * 2);
+                showFeedback('🔄 对倒出货', '维持成交量，实际减仓');
+            }
+            renderGame();
+        }
+
+        // ----- 辅助操作（带音效）-----
+        function setPhase(phase) { 
+            playBeep('phase');
+            if (!gameFinished) { 
+                player.phase = phase; 
+                showFeedback('🎯 策略切换', `当前策略：${phase}阶段`); 
+                renderGame(); 
+            } 
+        }
+        function smartBuy() { playBeep('click'); buyShares(Math.min(Math.floor(player.capital / market.price * 0.2), 200000)); }
+        function smartSell() { playBeep('click'); sellShares(Math.min(player.shares * 0.1, 150000)); }
+        function buyMax() { playBeep('click'); buyShares(Math.floor(player.capital / market.price * 0.95)); }
+        function sellMax() { playBeep('click'); sellShares(player.shares); } // 清仓按钮，但内部会受限
+        function checkStatus() {
+            playBeep('click');
+            let control = getControlPower();
+            showFeedback('🔍 盘口侦察', 
+                `跟风盘 ${(market.followerRatio*100).toFixed(0)}% | 监管 ${market.regulatorRisk}% | 控盘 ${(control.ratio*100).toFixed(1)}% (${control.multiplier.toFixed(1)}x) | 三日偏离 ${market.deviation3Day.toFixed(1)}%`);
+            renderGame();
+        }
+        function toggleGuide() {
+            playBeep('click');
+            showGuide = !showGuide;
+            renderGame();
+        }
+
+        // ----- 切换盘口规模（重置）-----
+        function setMarketSize(size) {
+            playBeep('reset');
+            CURRENT_SIZE = size;
+            player = {
+                capital: INIT_CAPITAL,
+                shares: 0,
+                cost: 0,
+                phase: '吸筹',
+                totalAsset: INIT_CAPITAL
+            };
+            dayCount = 0;
+            gameFinished = false;
+            finalResult = null;
+            initMarket(size);
+            showFeedback('🔄 切换盘口', `当前：${MARKET_SIZES[size].name} · ${MARKET_SIZES[size].desc}`);
+            renderGame();
+        }
+
+        // ----- 重置游戏（保留当前盘口）-----
+        function resetGame() {
+            playBeep('reset');
+            player = {
+                capital: INIT_CAPITAL,
+                shares: 0,
+                cost: 0,
+                phase: '吸筹',
+                totalAsset: INIT_CAPITAL
+            };
+            dayCount = 0;
+            gameFinished = false;
+            finalResult = null;
+            initMarket(CURRENT_SIZE);
+            showFeedback('🔄 重置', `${MARKET_SIZES[CURRENT_SIZE].name} · 5亿资金开局`);
+            renderGame();
+        }
+
+        // ----- K线渲染（日K线）-----
+        function renderKlineChart() {
+            const canvas = document.getElementById('klineCanvas');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const w = canvas.width, h = canvas.height;
+            ctx.clearRect(0,0,w,h);
+            ctx.fillStyle = '#0f1218';
+            ctx.fillRect(0,0,w,h);
+            
+            let allCandles = [...klineData];
+            if (currentCandle) allCandles.push(currentCandle);
+            if (allCandles.length === 0) return;
+            
+            let maxP = Math.max(...allCandles.map(c=>c.high), market.price);
+            let minP = Math.min(...allCandles.map(c=>c.low), market.price);
+            let pad = (maxP - minP) * 0.1;
+            maxP += pad; minP = Math.max(0, minP - pad);
+            
+            let candleW = (w - 70) / 35;
+            let startX = 55;
+            
+            ctx.strokeStyle = '#2a2f3a';
+            ctx.lineWidth = 0.3;
+            ctx.font = '9px sans-serif';
+            ctx.fillStyle = '#94a3b8';
+            
+            for (let i = 0; i <= 4; i++) {
+                let price = minP + (maxP - minP) * (1 - i/4);
+                let y = 20 + (h - 50) * (i/4);
+                ctx.beginPath(); ctx.moveTo(45, y); ctx.lineTo(w-15, y); ctx.stroke();
+                ctx.fillText('¥' + price.toFixed(1), 10, y+3);
+            }
+            ctx.fillText('0', startX, h-25);
+            ctx.fillText('20', startX + 20 * candleW, h-25);
+            ctx.fillText('30', startX + 30 * candleW, h-25);
+            
+            allCandles.forEach((c,i)=>{
+                let x = startX + i * candleW;
+                let highY = 20 + (h - 50) * (1 - (c.high - minP)/(maxP-minP));
+                let lowY = 20 + (h - 50) * (1 - (c.low - minP)/(maxP-minP));
+                let openY = 20 + (h - 50) * (1 - (c.open - minP)/(maxP-minP));
+                let closeY = 20 + (h - 50) * (1 - (c.close - minP)/(maxP-minP));
+                let isUp = c.close >= c.open;
+                ctx.strokeStyle = isUp ? '#26a69a' : '#ef5350';
+                ctx.fillStyle = isUp ? '#26a69a' : '#ef5350';
+                ctx.beginPath();
+                ctx.moveTo(x + candleW*0.3, highY);
+                ctx.lineTo(x + candleW*0.3, lowY);
+                ctx.stroke();
+                let bodyY = Math.min(openY, closeY);
+                let bodyH = Math.abs(closeY - openY) || 2;
+                ctx.fillRect(x + candleW*0.2, bodyY, candleW*0.2, bodyH);
+                ctx.fillStyle = '#3b82f6';
+                let volH = (c.volume / 3000000) * 40;
+                if(volH>40) volH=40;
+                ctx.fillRect(x + candleW*0.2, h-20, candleW*0.2, -volH);
+            });
+            
+            ctx.fillStyle = '#f1f5f9';
+            ctx.font = 'bold 10px sans-serif';
+            ctx.fillText('¥' + market.price.toFixed(2), w-80, 20);
+        }
+
+        // ----- 主渲染（带新手说明）-----
+        function renderGame() {
+            player.totalAsset = player.capital + player.shares * market.price;
+            let profit = player.totalAsset - INIT_CAPITAL;
+            let profitRatio = (profit / INIT_CAPITAL * 100).toFixed(1);
+            let control = getControlPower();
+            
+            let html = `
+                <div class="space-y-4">
+                    <!-- 头部 -->
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h1 class="text-2xl font-bold bg-gradient-to-r from-orange-400 to-red-400 bg-clip-text text-transparent">
+                                ⚡ 主力操盘
+                            </h1>
+                            <div class="flex items-center gap-2 mt-1 flex-wrap">
+                                <span class="text-xs bg-gray-800 px-3 py-1 rounded-full">📆 ${dayCount}天</span>
+                                <span class="text-xs bg-gray-800 px-3 py-1 rounded-full">📊 ${MARKET_SIZES[CURRENT_SIZE].name}</span>
+                                <span class="text-xs bg-blue-900/50 text-blue-300 px-3 py-1 rounded-full">
+                                    🎮 控盘 ${(control.ratio*100).toFixed(1)}% x${control.multiplier.toFixed(1)}
+                                </span>
+                                ${market.suspended ? '<span class="text-xs bg-red-900/50 text-red-400 px-3 py-1 rounded-full">⏸️ 停牌 ' + market.suspendDays + '天</span>' : ''}
+                            </div>
+                        </div>
+                        <div class="text-right">
+                            <div class="text-sm text-gray-400">总资产</div>
+                            <div class="text-xl font-bold ${profit>=0?'text-green-400':'text-red-400'}">
+                                ${formatMoney(player.totalAsset)}
+                            </div>
+                            <div class="text-xs ${profit>=0?'text-green-400':'text-red-400'}">
+                                ${profit>=0?'+':''}${profitRatio}%
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 玩法说明（可折叠） -->
+                    <div class="guide-card rounded-2xl border border-blue-500/30 overflow-hidden">
+                        <button onclick="toggleGuide()" class="w-full flex justify-between items-center p-4 text-left bg-blue-900/20">
+                            <span class="font-semibold flex items-center gap-2"><i class="fas fa-info-circle text-blue-400"></i> 新手快速入门</span>
+                            <i class="fas ${showGuide ? 'fa-chevron-up' : 'fa-chevron-down'} text-gray-400"></i>
+                        </button>
+                        ${showGuide ? `
+                        <div class="p-4 text-xs space-y-2 bg-gray-900/80">
+                            <p>🎯 <span class="text-blue-400">控盘力</span>：持股/流通盘，越高拉升越省资金，上限100%</p>
+                            <p>📊 <span class="text-yellow-400">跟风盘</span>：市场追涨意愿，高跟风易拉升，低跟风易砸盘</p>
+                            <p>⚠️ <span class="text-red-400">监管停牌</span>：连续三日涨跌±20%停牌1-2天</p>
+                            <p>💰 <span class="text-green-400">拉升耗资</span>：拉抬股价需要现金，控盘力高可降低成本</p>
+                            <p>🧊 <span class="text-purple-400">卖出受限</span>：单笔卖出不能超过市场深度，跌停时更难</p>
+                            <p class="text-gray-500 mt-1">—— 现在你就是主力，5亿资金，自由操盘 ——</p>
+                        </div>
+                        ` : ''}
+                    </div>
+
+                    <!-- 盘口切换 -->
+                    <div class="grid grid-cols-3 gap-2">
+                        ${Object.keys(MARKET_SIZES).map(size=>`
+                            <button onclick="setMarketSize('${size}')" class="btn-clickable py-2 rounded-xl text-xs font-medium ${CURRENT_SIZE===size?'bg-blue-600 border border-blue-400':'bg-gray-800 border border-gray-700'}">
+                                ${size==='小盘'?'🟢':size==='中盘'?'🟡':'🔵'} ${size}
+                            </button>
+                        `).join('')}
+                    </div>
+
+                    <!-- K线图 -->
+                    <div class="bg-gray-900/90 rounded-2xl p-4 border border-white/10">
+                        <div class="flex justify-between items-center mb-1">
+                            <span class="text-sm font-semibold">📈 日K线</span>
+                            <span class="text-xs text-gray-400">流通盘 ${formatVolume(market.totalShares)}</span>
+                        </div>
+                        <canvas id="klineCanvas" width="340" height="200" class="w-full h-auto kline-canvas"></canvas>
+                        
+                        <!-- 盘口数据 -->
+                        <div class="grid grid-cols-5 gap-1 mt-4 text-xs">
+                            <div class="bg-black/40 p-2 rounded">
+                                <div class="text-gray-500">现价</div>
+                                <div class="font-bold ${market.limitUp?'text-red-400':market.limitDown?'text-green-400':'text-white'}">
+                                    ¥${market.price.toFixed(2)}
+                                </div>
+                            </div>
+                            <div class="bg-black/40 p-2 rounded">
+                                <div class="text-gray-500">涨跌</div>
+                                <div class="font-bold ${market.price>=market.preClose?'text-red-400':'text-green-400'}">
+                                    ${((market.price-market.preClose)/market.preClose*100).toFixed(1)}%
+                                </div>
+                            </div>
+                            <div class="bg-black/40 p-2 rounded">
+                                <div class="text-gray-500">持仓</div>
+                                <div class="font-bold text-blue-400">${((player.shares/market.totalShares)*100).toFixed(1)}%</div>
+                            </div>
+                            <div class="bg-black/40 p-2 rounded">
+                                <div class="text-gray-500">跟风</div>
+                                <div class="font-bold ${market.followerRatio>0.6?'text-orange-400':'text-green-400'}">
+                                    ${(market.followerRatio*100).toFixed(0)}%
+                                </div>
+                            </div>
+                            <div class="bg-black/40 p-2 rounded">
+                                <div class="text-gray-500">监管</div>
+                                <div class="font-bold ${market.regulatorRisk>70?'text-red-400':market.regulatorRisk>40?'text-yellow-400':'text-green-400'}">
+                                    ${market.regulatorRisk}%
+                                </div>
+                            </div>
+                        </div>
+                        <div class="flex justify-between text-xs text-gray-400 mt-2">
+                            <span>📊 今量: ${formatVolume(market.volume)}</span>
+                            <span>🔄 换手: ${(market.volume/market.totalShares*100).toFixed(1)}%</span>
+                            <span>📚 总量: ${formatVolume(market.totalVolume)}</span>
+                        </div>
+                        ${player.capital > 0 ? `
+                        <div class="mt-2 text-xs ${(player.capital/market.price * market.price >= market.preClose * 1.1 * (player.shares+player.capital/market.price)) ? 'text-yellow-400' : 'text-gray-500'}">
+                            💡 全仓买入约 ${((player.capital/market.price)/10000).toFixed(0)}万股，${(player.capital/market.price * market.price >= market.preClose * 1.1 * (player.shares+player.capital/market.price)) ? '可封涨停' : '不足封板'}
+                        </div>
+                        ` : ''}
+                        <div class="mt-1 text-xs ${Math.abs(market.deviation3Day)>=20 ? 'text-red-400' : 'text-gray-500'}">
+                            📉 三日累计: ${market.deviation3Day.toFixed(1)}% ${Math.abs(market.deviation3Day)>=20 ? '⚠️ 触发停牌' : ''}
+                        </div>
+                    </div>
+
+                    <!-- 买卖主操作区 -->
+                    <div class="bg-gray-900/70 rounded-2xl p-5 border border-gray-800">
+                        <div class="flex justify-between items-center mb-3">
+                            <h3 class="font-semibold flex items-center gap-2">
+                                <i class="fas fa-hand-holding-usd text-blue-400"></i> 资金操作
+                            </h3>
+                            <span class="text-xs text-gray-400">💰 可用 ${formatMoney(player.capital)}</span>
+                        </div>
+                        <div class="grid grid-cols-2 gap-4">
+                            <div class="space-y-2">
+                                <p class="text-xs text-gray-400"><i class="fas fa-cart-plus text-green-400 mr-1"></i>买入</p>
+                                <div class="grid grid-cols-2 gap-2">
+                                    <button onclick="buyShares(50000)" class="btn-clickable bg-green-600/30 border border-green-500/50 py-3 rounded-xl text-sm">5万股</button>
+                                    <button onclick="buyShares(100000)" class="btn-clickable bg-green-600/40 border border-green-500/50 py-3 rounded-xl text-sm">10万股</button>
+                                    <button onclick="buyShares(200000)" class="btn-clickable bg-green-600/50 border border-green-500 py-3 rounded-xl text-sm">20万股</button>
+                                    <button onclick="buyMax()" class="btn-clickable bg-green-600/60 border border-green-500 py-3 rounded-xl text-sm">满仓</button>
+                                </div>
+                            </div>
+                            <div class="space-y-2">
+                                <p class="text-xs text-gray-400"><i class="fas fa-credit-card text-red-400 mr-1"></i>卖出</p>
+                                <div class="grid grid-cols-2 gap-2">
+                                    <button onclick="sellShares(50000)" class="btn-clickable bg-red-600/30 border border-red-500/50 py-3 rounded-xl text-sm">5万股</button>
+                                    <button onclick="sellShares(100000)" class="btn-clickable bg-red-600/40 border border-red-500/50 py-3 rounded-xl text-sm">10万股</button>
+                                    <button onclick="sellShares(200000)" class="btn-clickable bg-red-600/50 border border-red-500 py-3 rounded-xl text-sm">20万股</button>
+                                    <button onclick="sellMax()" class="btn-clickable bg-red-600/60 border border-red-500 py-3 rounded-xl text-sm">清仓</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 四阶段策略区 -->
+                    <div class="bg-gray-900/70 rounded-2xl p-5 border border-gray-800">
+                        <div class="flex justify-between items-center mb-4">
+                            <h3 class="font-semibold flex items-center gap-2">
+                                <i class="fas ${getPhaseIcon()} text-yellow-500"></i> ${player.phase}策略 · 控盘倍率 ${getControlPower().multiplier.toFixed(1)}x
+                            </h3>
+                            <div class="flex gap-2">
+                                ${['吸筹','洗盘','拉升','出货'].map(p=>`
+                                    <button onclick="setPhase('${p}')" 
+                                        class="btn-clickable px-3 py-1 rounded-full text-xs font-medium
+                                        ${player.phase===p 
+                                            ? p==='吸筹'?'bg-blue-600'
+                                            : p==='洗盘'?'bg-purple-600'
+                                            : p==='拉升'?'bg-green-600'
+                                            : 'bg-red-600'
+                                            : 'bg-gray-700'}">
+                                        ${p}
+                                    </button>
+                                `).join('')}
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-4 gap-2 mt-2">
+                            ${renderPhaseActions()}
+                        </div>
+                    </div>
+
+                    <!-- 反馈 -->
+                    <div class="bg-gray-800/80 rounded-xl p-4 border-l-4 border-blue-500 action-feedback">
+                        <div class="flex gap-3">
+                            <i class="fas ${getActionIcon()} text-blue-400"></i>
+                            <div>
+                                <p class="text-sm font-medium">${lastAction}</p>
+                                <p class="text-xs text-gray-400 mt-1">${lastActionResult}</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 等待/侦察/重置 -->
+                    <div class="flex justify-center gap-4 mt-2">
+                        <button onclick="waitDay()" class="btn-clickable bg-gray-700 hover:bg-gray-600 px-6 py-3 rounded-xl text-sm flex items-center gap-2">
+                            <i class="fas fa-clock"></i> 等待一日
+                        </button>
+                        <button onclick="checkStatus()" class="btn-clickable bg-gray-700 hover:bg-gray-600 px-6 py-3 rounded-xl text-sm flex items-center gap-2">
+                            <i class="fas fa-search"></i> 侦察
+                        </button>
+                        <button onclick="resetGame()" class="btn-clickable bg-gray-700 hover:bg-gray-600 px-6 py-3 rounded-xl text-sm flex items-center gap-2">
+                            <i class="fas fa-rotate-left"></i> 重置
+                        </button>
+                    </div>
+
+                    <!-- 结算 -->
+                    ${gameFinished && finalResult ? `
+                    <div class="bg-gradient-to-br from-gray-900 to-black border border-yellow-500/50 rounded-2xl p-6 mt-4 text-center">
+                        <h2 class="text-3xl font-bold mb-2">🏁 一轮游结算</h2>
+                        <div class="grid grid-cols-2 gap-4 my-4">
+                            <div class="bg-black/40 p-3 rounded-xl">
+                                <div class="text-gray-400 text-sm">操盘天数</div>
+                                <div class="text-2xl font-bold text-white">${finalResult.days}</div>
+                            </div>
+                            <div class="bg-black/40 p-3 rounded-xl">
+                                <div class="text-gray-400 text-sm">总收益率</div>
+                                <div class="text-2xl font-bold ${finalResult.profit>=0?'text-green-400':'text-red-400'}">
+                                    ${finalResult.rate}%
+                                </div>
+                            </div>
+                        </div>
+                        <div class="text-6xl font-black my-4 ${finalResult.rating.startsWith('S')?'text-yellow-400':'text-blue-400'}">
+                            ${finalResult.rating}
+                        </div>
+                        <p class="text-xs text-gray-500 mb-4">评级 ${finalResult.rating}  ·  利润 ${formatMoney(finalResult.profit)}</p>
+                        <button onclick="resetGame()" class="btn-clickable w-full bg-blue-600 py-4 rounded-xl font-bold">🔄 再开一轮</button>
+                    </div>
+                    ` : ''}
+                </div>
+            `;
+            
+            document.getElementById('app').innerHTML = html;
+            setTimeout(() => renderKlineChart(), 20);
+        }
+
+        // ----- 阶段策略按钮渲染（带拉升耗资）-----
+        function renderPhaseActions() {
+            if (gameFinished || market.suspended) {
+                return `<div class="col-span-4 text-center text-gray-500 py-2">⏸️ 当前无法操作</div>`;
+            }
+            switch(player.phase) {
+                case '吸筹':
+                    return `
+                        <button onclick="smartBuy()" class="btn-clickable bg-blue-600/30 border border-blue-500 py-2 rounded-xl text-xs"><i class="fas fa-robot mr-1"></i>智能吸筹</button>
+                        <button onclick="pressPrice()" class="btn-clickable bg-gray-700/50 border border-gray-600 py-2 rounded-xl text-xs"><i class="fas fa-hammer mr-1"></i>压单</button>
+                        <button onclick="washCollect()" class="btn-clickable bg-gray-700/50 border border-gray-600 py-2 rounded-xl text-xs"><i class="fas fa-arrow-down mr-1"></i>挖坑吸</button>
+                        <button onclick="washSideways()" class="btn-clickable bg-gray-700/50 border border-gray-600 py-2 rounded-xl text-xs"><i class="fas fa-chart-line mr-1"></i>对倒放量</button>
+                    `;
+                case '洗盘':
+                    return `
+                        <button onclick="washShake()" class="btn-clickable bg-purple-600/30 border border-purple-500 py-2 rounded-xl text-xs"><i class="fas fa-bolt mr-1"></i>急跌洗</button>
+                        <button onclick="washSideways()" class="btn-clickable bg-indigo-600/30 border border-indigo-500 py-2 rounded-xl text-xs"><i class="fas fa-wave-square mr-1"></i>横盘洗</button>
+                        <button onclick="washCollect()" class="btn-clickable bg-gray-700/50 border border-gray-600 py-2 rounded-xl text-xs"><i class="fas fa-arrow-down mr-1"></i>挖坑洗</button>
+                        <button onclick="washFakeBreak()" class="btn-clickable bg-purple-600/50 border border-purple-500 py-2 rounded-xl text-xs"><i class="fas fa-arrow-up mr-1"></i>假突破</button>
+                    `;
+                case '拉升':
+                    return `
+                        <button onclick="pullUp(0.05)" class="btn-clickable bg-green-600/30 border border-green-500 py-2 rounded-xl text-xs"><i class="fas fa-arrow-up mr-1"></i>+5%</button>
+                        <button onclick="pullUp(0.08)" class="btn-clickable bg-green-600/40 border border-green-500 py-2 rounded-xl text-xs"><i class="fas fa-arrow-up mr-1"></i>+8%</button>
+                        <button onclick="pullUp(0.1)" class="btn-clickable bg-green-600/50 border border-green-500 py-2 rounded-xl text-xs"><i class="fas fa-bolt mr-1"></i>涨停</button>
+                        <button onclick="pullUpPulse()" class="btn-clickable bg-green-600/60 border border-green-500 py-2 rounded-xl text-xs"><i class="fas fa-wave-square mr-1"></i>脉冲</button>
+                    `;
+                case '出货':
+                    return `
+                        <button onclick="smartSell()" class="btn-clickable bg-red-600/30 border border-red-500 py-2 rounded-xl text-xs"><i class="fas fa-robot mr-1"></i>智能派发</button>
+                        <button onclick="maintainPrice()" class="btn-clickable bg-gray-700/50 border border-gray-600 py-2 rounded-xl text-xs"><i class="fas fa-shield mr-1"></i>托盘</button>
+                        <button onclick="pullUp(0.03)" class="btn-clickable bg-orange-600/30 border border-orange-500 py-2 rounded-xl text-xs"><i class="fas fa-chart-line mr-1"></i>边拉边出</button>
+                        <button onclick="sellFake()" class="btn-clickable bg-red-600/50 border border-red-500 py-2 rounded-xl text-xs"><i class="fas fa-repeat mr-1"></i>对倒出货</button>
+                    `;
+                default: return '';
+            }
+        }
+
+        // ----- 辅助函数 -----
+        function formatMoney(num) {
+            if (num >= 1e8) return (num/1e8).toFixed(2) + '亿';
+            if (num >= 1e4) return (num/1e4).toFixed(2) + '万';
+            return num.toFixed(0);
+        }
+        function formatVolume(vol) {
+            if (vol >= 1e4) return (vol/1e4).toFixed(1) + '万股';
+            return vol + '股';
+        }
+        function getPhaseIcon() {
+            return { '吸筹':'fa-cart-plus', '洗盘':'fa-wind', '拉升':'fa-rocket', '出货':'fa-coins' }[player.phase] || 'fa-flag';
+        }
+        function getActionIcon() {
+            if (lastAction.includes('买入')) return 'fa-cart-plus';
+            if (lastAction.includes('卖出')) return 'fa-credit-card';
+            if (lastAction.includes('洗盘')) return 'fa-wind';
+            if (lastAction.includes('拉升')) return 'fa-rocket';
+            if (lastAction.includes('停牌')) return 'fa-ban';
+            if (lastAction.includes('复牌')) return 'fa-check-circle';
+            return 'fa-circle-info';
+        }
+        function showFeedback(action, result) {
+            lastAction = action;
+            lastActionResult = result;
+        }
+
+        // 初始化音频（等待用户首次点击）
+        initAudio();
+        // 启动游戏
+        initMarket(CURRENT_SIZE);
+        renderGame();
+    </script>
+</body>
+</html>
